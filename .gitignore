@@ -2,3 +2,5 @@ central.db
 .DS_Store
 __pycache__/
 .env
+*.pem
+wm.db
