@@ -1,6 +1,5 @@
 import argparse
 import json
-import os
 import queue
 import socket
 import ssl
@@ -8,6 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from cryptography.fernet import Fernet
 from protocol import send_message, recv_message
 
 parser = argparse.ArgumentParser(description="WM_WS_M")
@@ -22,7 +22,11 @@ args = parser.parse_args()
 # each socket belongs to one thread, the threads only talk through these
 to_central = queue.Queue()  # LEAK, LEAK_CLEARED, DONE ... for central
 to_engine = queue.Queue()   # START, BLOCK, ACTIVATE ... from central
-state = {"leak": False, "progress": "", "last_progress": "", "token": "", "last_answer": ""}
+state = {"leak": False, "progress": "", "last_progress": "", "token": "", "key": "", "last_answer": "",
+         "wrong_key": False, "garbled": False, "revoked": False}
+bad_key = Fernet.generate_key().decode()  # used by menu option 4 to test what a wrong key does
+want_central = threading.Event()  # set by menu option 2, cleared when central refuses us
+tls = ssl._create_unverified_context()  # central and registry use self signed certificates
 
 
 def every_second(function, *function_args):
@@ -82,7 +86,9 @@ def health_check(conn, engine_lost):
         while not to_engine.empty():
             command = to_engine.get()
             send_message(conn, command)
-            print(f"Told the engine {command}, it said {recv_message(conn)}")
+            reply = recv_message(conn)
+            if not command.startswith("INFO"):
+                print(f"Told the engine {command}, it said {reply}")
 
     except OSError:  # timeout or engine closed the connection
         state["progress"] = ""
@@ -116,25 +122,56 @@ def engine_side():
 
 # ---------- central side ----------
 
-def report(sock, central_lost):
-    try:
-        while not to_central.empty():
-            message = to_central.queue[0]  # only removed once central ACKs it
-            if not send_message(sock, message):
-                break
-            to_central.get()
+def unintelligible(bad):
+    # only say it when it changes, the engine gets told too
+    if bad == state["garbled"]:
+        return
+    state["garbled"] = bad
+    text = "Unintelligible messages with WM_Central" if bad else "messages with WM_Central are readable again"
+    print(text)
+    to_engine.put(f"INFO#{text}")
 
-        poll = f"POLL#{args.ws_id}"
-        if state["progress"]:
-            poll += f"#{state['progress']}"
-        send_message(sock, poll)
-        command = recv_message(sock)
-        if command and command != "NONE":
-            print(f"Central wants us to {command}")
-            to_engine.put(command)
+
+def revoked(central_lost):
+    # central dropped our key: no auto reconnect, the user has to authenticate again from the menu
+    print("WM_Central revoked our key, station is out of service. authenticate again (2) to get a new one")
+    state["revoked"] = True
+    state["key"] = ""
+    want_central.clear()
+    to_engine.put("BLOCK")
+    to_engine.put("INFO#key revoked by WM_Central, waiting for a new authentication")
+    central_lost.set()
+
+
+def report(sock, central_lost):
+    key = bad_key if state["wrong_key"] else state["key"]
+    try:
+        ok = True
+        while ok and not to_central.empty():
+            message = to_central.queue[0]  # only removed once central ACKs it
+            ok = send_message(sock, message, key)
+            if ok:
+                to_central.get()
+
+        if ok:
+            poll = f"POLL#{args.ws_id}"
+            if state["progress"]:
+                poll += f"#{state['progress']}"
+            ok = send_message(sock, poll, key)  # NACK = central couldn't read it, so no answer is coming
+        if ok:
+            command = recv_message(sock, key)
+            ok = command is not None
+            if command == "REVOKED":
+                revoked(central_lost)
+                return
+            if command and command != "NONE":
+                print(f"Central wants us to {command}")
+                to_engine.put(command)
+        unintelligible(not ok)
 
     except OSError:
         print("Unable to connect to WM_Central, connection lost")
+        to_engine.put("INFO#Unable to connect to WM_Central.")
         central_lost.set()
         return
 
@@ -143,27 +180,46 @@ def report(sock, central_lost):
 
 def central_side():
     while True:
+        want_central.wait()
         try:
-            sock = socket.create_connection((args.central_ip, args.central_port), timeout=5)
-            send_message(sock, f"REGISTER#{args.ws_id}#{args.location}")
+            sock = tls.wrap_socket(socket.create_connection((args.central_ip, args.central_port), timeout=5))
+            send_message(sock, f"AUTH#{args.ws_id}#{state['token']}")
             reply = recv_message(sock)
         except OSError:
             print("Unable to connect to WM_Central, retrying in 3 s")
             time.sleep(3)
             continue
 
-        if reply is None or reply.startswith("REGISTER_DENIED"):
-            print(f"Central said no: {reply}")
-            os._exit(1)
-        print(f"Hooked up to WM_Central at {args.central_ip}:{args.central_port}, it said {reply}")
+        if reply is None or not reply.startswith("AUTH_OK"):
+            sock.close()
+            reason = reply.split("#")[1] if reply and "#" in reply else "no answer"
+            if reason == "already connected":  # central hasn't noticed our old connection died yet
+                print("central still thinks we're connected, trying again in 3 s")
+                time.sleep(3)
+                continue
+            want_central.clear()
+            if reason == "token expired":
+                print("token expired, register again (1) and then authenticate (2)")
+            else:
+                print(f"central said no: {reason}")
+            continue
 
-        if state["leak"]:  # always after connecting to central, it thinks we are REGISTER
+        state["key"] = reply.split("#")[1]
+        state["garbled"] = False
+        print(f"authenticated with WM_Central at {args.central_ip}:{args.central_port}, got key {state['key'][:6]}...")
+        to_engine.put("INFO#connected to WM_Central")
+        if state["revoked"]:  # new key, the engine can work again
+            state["revoked"] = False
+            to_engine.put("ACTIVATE")
+
+        if state["leak"]:  # after auth central thinks we are AVAILABLE, tell it about the leak again
             to_central.put(f"LEAK#{args.ws_id}")
 
         central_lost = threading.Event()
         report(sock, central_lost)
         central_lost.wait()
         sock.close()
+        state["key"] = ""  # central forgets it too, next auth gives a new one
 
 
 # ---------- registry side ----------
@@ -176,9 +232,8 @@ def registry_call(method, body=None):
     request.add_header("Content-Type", "application/json")
     if state["token"]:
         request.add_header("Authorization", f"Bearer {state['token']}")
-    context = ssl._create_unverified_context()  # self signed certificate
     try:
-        with urllib.request.urlopen(request, context=context, timeout=5) as response:
+        with urllib.request.urlopen(request, context=tls, timeout=5) as response:
             return response.status, json.loads(response.read())
     except urllib.error.HTTPError as error:  # the registry answered with 4xx
         return error.code, json.loads(error.read() or b"{}")
@@ -188,45 +243,65 @@ def registry_call(method, body=None):
 
 
 def register():
-    print(f"Asking the Registry to sign up {args.ws_id} at {args.location}...")
+    print(f"asking the registry to sign up {args.ws_id} at {args.location}...")
     answer = registry_call("PUT", {"location": args.location})
     if answer is None:
         return
     status, data = answer
     if status == 200:
         state["token"] = data["token"]
-        print(f"Done, {args.ws_id} is registered. Got token {data['token'][:6]}..., good until {data['expires']}")
+        print(f"{args.ws_id} is registered. Got token {data['token'][:6]}..., until {data['expires']}")
     else:
-        print(f"Registry didn't take it: {data.get('error', status)}")
+        print(f"registry didn't take it: {data.get('error', status)}")
 
 
 def deregister():
     if not state["token"]:
-        print("We're not registered yet, so there's nothing to remove")
+        print("not registered yet, nothing to remove")
         return
-    print(f"Asking the Registry to forget {args.ws_id}...")
+    print(f"asking the registry to forget {args.ws_id}...")
     answer = registry_call("DELETE")
     if answer is None:
         return
     status, data = answer
     if status == 200:
         state["token"] = ""
-        print(f"Done, {args.ws_id} is off the Registry")
+        print(f"{args.ws_id} is off the registry")
     else:
-        print(f"Registry wouldn't remove us: {data.get('error', status)}")
+        print(f"registry didn't remove: {data.get('error', status)}")
+
+
+def authenticate():
+    if not state["token"]:
+        print("no token yet, register first (1)")
+        return
+    if want_central.is_set():
+        print("already authenticated (or trying to)")
+        return
+    print(f"authenticating {args.ws_id} with WM_Central...")
+    want_central.set()
+
+
+def toggle_wrong_key():
+    state["wrong_key"] = not state["wrong_key"]
+    print("now using a wrong key (test)" if state["wrong_key"] else "back to the real key")
 
 
 def menu():
     while True:
-        print("\n1 register   3 deregister")
+        print("\n1 register   2 authenticate   3 deregister   4 toggle wrong key (test)")
         try:
             option = input().strip()
-        except EOFError:  # no terminal attached (docker compose up), keep running without menu
+        except EOFError:
             return
         if option == "1":
             register()
+        elif option == "2":
+            authenticate()
         elif option == "3":
             deregister()
+        elif option == "4":
+            toggle_wrong_key()
 
 
 print(f"Monitor for {args.ws_id} starting up. Engine port {args.engine_port}, "

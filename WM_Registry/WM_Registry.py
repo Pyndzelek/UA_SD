@@ -8,7 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 parser = argparse.ArgumentParser(description="WM_Registry")
 parser.add_argument("port", type=int)  # 8443
-parser.add_argument("--db", default="wm.db")
+parser.add_argument("--db", default="../wm.db")  # shared with WM_Central
 parser.add_argument("--token-minutes", type=int, default=60)
 parser.add_argument("--cert", default="cert.pem")
 parser.add_argument("--key", default="key.pem")

@@ -42,6 +42,9 @@
       .DISCONNECTED {
         background: #ccc;
       }
+      .error {
+        color: #c00;
+      }
       #summary span {
         display: inline-block;
         padding: 4px 12px;
@@ -95,6 +98,7 @@
           <th>Operator</th>
           <th>Flow</th>
           <th>Volume</th>
+          <th>Error</th>
           <th>Actions</th>
         </tr>
       </thead>
@@ -158,6 +162,7 @@
               `<td>${watering ? (s.operator ?? "") : ""}</td>` +
               `<td>${watering ? (s.flow ?? 0) + " l/min" : ""}</td>` +
               `<td>${volume}</td>` +
+              `<td class="error">${s.error ?? ""}</td>` +
               `<td>${buttons(id, s.state)}</td></tr>`;
           }
           document.getElementById("rows").innerHTML = html;

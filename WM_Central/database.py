@@ -1,6 +1,7 @@
 import sqlite3
+import time
 
-DB_FILE = "central.db"
+DB_FILE = "../wm.db"
 
 
 def init_db(db_file):
@@ -8,19 +9,31 @@ def init_db(db_file):
     DB_FILE = db_file
     try:
         with sqlite3.connect(DB_FILE) as db:
-            db.execute("CREATE TABLE IF NOT EXISTS stations (ws_id TEXT PRIMARY KEY, location TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS registry (ws_id TEXT PRIMARY KEY, location TEXT, token TEXT, expires REAL)")
+            db.execute("CREATE TABLE IF NOT EXISTS audit (time TEXT, who TEXT, ip TEXT, action TEXT, detail TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS operators (op_id TEXT PRIMARY KEY)")
             print("Database initialized")
     except:
         print("Error initializing database")
 
 
-def save_station(ws_id, location):
+def find_registered(ws_id):
+    # (location, token, expires) or None
     try:
         with sqlite3.connect(DB_FILE) as db:
-            db.execute("INSERT OR REPLACE INTO stations (ws_id, location) VALUES (?, ?)", (ws_id, location))
+            return db.execute("SELECT location, token, expires FROM registry WHERE ws_id = ?", (ws_id,)).fetchone()
     except:
-        print("Error saving station")
+        print("Error reading registry")
+        return None
+
+
+def audit(who, ip, action, detail):
+    try:
+        with sqlite3.connect(DB_FILE) as db:
+            db.execute("INSERT INTO audit VALUES (?, ?, ?, ?, ?)",
+                       (time.strftime("%Y-%m-%d %H:%M:%S"), who, ip, action, detail))
+    except:
+        print("couldn't write to the audit table")
 
 
 def save_operator(op_id):
@@ -34,7 +47,7 @@ def save_operator(op_id):
 def load_stations():
     try:
         with sqlite3.connect(DB_FILE) as db:
-            return db.execute("SELECT ws_id, location FROM stations").fetchall()
+            return db.execute("SELECT ws_id, location FROM registry").fetchall()
     except:
         print("Error loading stations")
         return []

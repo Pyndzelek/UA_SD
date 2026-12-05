@@ -94,6 +94,9 @@ def serve(sock):
             state["blocked"] = False
             print("Activated")
             send_message(sock, "ACTIVATED")
+        elif fields[0] == "INFO":  # news from the monitor about WM_Central
+            print(fields[1])
+            send_message(sock, "OK")
         elif fields[0] == "HEALTH_CHECK":
             answer_health_check(sock)
 

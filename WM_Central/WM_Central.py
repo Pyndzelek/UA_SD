@@ -1,8 +1,10 @@
 import argparse
 import socket
+import ssl
 import threading
+from cryptography.fernet import Fernet
 from protocol import recv_message, send_message
-from database import init_db, load_stations, load_operators, save_station, save_operator
+from database import init_db, load_stations, load_operators, save_operator, find_registered, audit
 from kafka import KafkaConsumer, KafkaProducer
 
 import json
@@ -34,17 +36,22 @@ parser = argparse.ArgumentParser(description="WM_Central")
 parser.add_argument("port", type=int) 
 parser.add_argument("kafka")  # localhost:9092
 parser.add_argument("--panel-port", type=int, default=8000)
-parser.add_argument("--db", default="central.db")
+parser.add_argument("--db", default="../wm.db")  # shared with WM_Registry
+parser.add_argument("--cert", default="cert.pem")
+parser.add_argument("--key", default="key.pem")
 args = parser.parse_args()
 
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind(("0.0.0.0", args.port))
 server.listen()
-print(f"WM_Central listening on port {args.port}")
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(args.cert, args.key)
+print(f"WM_Central listening on port {args.port} (tls)")
 
 stations = {}
 pending = {}
+keys = {}  # ws_id token key, only in memory and new on every auth
 operators = {}
 producer = KafkaProducer(bootstrap_servers=args.kafka)
 
@@ -67,34 +74,75 @@ print_stations()
 print(f"Registered operators: {', '.join(registered_operators)}")
 
 
+def check_auth(ws_id, token):
+    # returns None if ok, otherwise the reason
+    row = find_registered(ws_id)
+    if row is None:
+        return "not registered"
+    if token != row[1]:
+        return "wrong token"
+    if time.time() > row[2]:
+        return "token expired"
+    if ws_id in keys:  # a live session holds a key, a revoked or lost one doesn't
+        return "already connected"
+    return None
+
+
+def unknown(ws_id, ip, bad):
+    # only print and audit when it changes, not on every poll
+    error = f"Unable to connect to WS {ws_id}. unknown messages." if bad else ""
+    if stations[ws_id].get("error", "") == error:
+        return
+    stations[ws_id]["error"] = error
+    if bad:
+        print(error)
+        audit(ws_id, ip, "ERROR", "unknown messages, wrong key")
+    else:
+        print(f"{ws_id} messages are readable again")
+        audit(ws_id, ip, "RECOVERED", "messages readable again")
+
+
 def handle_monitor(conn, addr):
-    print(f"Connection from {addr}")
+    print(f"connection from {addr[0]}")
     ws_id = None
     conn.settimeout(5)  # monitor polls every second, 5 s of silence = disconnected
     try:
+        conn = tls.wrap_socket(conn, server_side=True)
         while True:
-            message = recv_message(conn)
+            message = recv_message(conn, keys.get(ws_id))
             if message is None:
+                if ws_id is not None:  # couldn't decrypt it, the monitor uses another key
+                    unknown(ws_id, addr[0], True)
                 continue
-            print(f"Received: {message}")
-
+            if ws_id is not None:
+                unknown(ws_id, addr[0], False)
             fields = message.split("#")
-            if fields[0] == "REGISTER":
-                # new stations are registered automatically, only a duplicate ID is denied
-                if fields[1] in stations and stations[fields[1]]["state"] != "DISCONNECTED":
-                    print(f"DENIED registration of {fields[1]}: already connected")
-                    send_message(conn, "REGISTER_DENIED#already connected")
+            if len(fields) < 2:
+                print(f"got junk from {addr[0]}: {message}")
+                continue
+            if fields[0] == "AUTH":
+                print(f"{addr[0]} wants to authenticate as {fields[1]}")
+            elif message != f"POLL#{ws_id}":  # a bare poll every second is just noise
+                print(f"got {message}")
+
+            if fields[0] == "AUTH":  # AUTH#ws#token
+                reason = check_auth(fields[1], fields[2] if len(fields) > 2 else "")
+                if reason:
+                    print(f"{fields[1]} from {addr[0]} denied: {reason}")
+                    audit(fields[1], addr[0], "AUTH_FAIL", reason)
+                    send_message(conn, f"AUTH_DENIED#{reason}")
                     return
                 ws_id = fields[1]
-                print(f"Station {ws_id} registered at {fields[2]}")
-                send_message(conn, f"REGISTER_OK#{ws_id}")
-                stations[ws_id] = {"location": fields[2], "state": "AVAILABLE"}
-                save_station(ws_id, fields[2])
+                keys[ws_id] = Fernet.generate_key().decode()
+                send_message(conn, f"AUTH_OK#{keys[ws_id]}")
+                print(f"{ws_id} authenticated from {addr[0]}, gave it a fresh key")
+                audit(ws_id, addr[0], "AUTH_OK", "new key")
+                stations[ws_id] = {"location": find_registered(ws_id)[0], "state": "AVAILABLE", "ip": addr[0]}
                 print_stations()
-            elif fields[1] not in stations:
-                print(f"Ignoring {fields[0]} from unknown station {fields[1]}")
+            elif ws_id is None or fields[1] != ws_id:  # only trust the station that authenticated here
+                print(f"ignoring {fields[0]} from {addr[0]}, not authenticated as {fields[1]}")
                 if fields[0] == "POLL":
-                    send_message(conn, "NONE")
+                    send_message(conn, "NONE", keys.get(ws_id))
             elif fields[0] == "LEAK":
                 stations[fields[1]]["state"] = "LEAK"
                 print_stations()
@@ -122,11 +170,17 @@ def handle_monitor(conn, addr):
             elif fields[0] == "POLL":
                 if len(fields) > 2:
                     report_progress(fields[1], fields[2:])
-                send_message(conn, pending.pop(fields[1], "NONE"))
+                reply = pending.pop(ws_id, "NONE")
+                send_message(conn, reply, keys[ws_id])
+                if reply == "REVOKED":  # told it with the old key, now forget the key and hang up
+                    del keys[ws_id]
+                    print(f"{ws_id} key revoked, connection closed. it has to authenticate again")
+                    return
 
     except OSError:  # closed, crashed or silent for 5 s
-        print(f"{addr} disconnected")
+        print(f"{ws_id or addr[0]} disconnected")
         if ws_id is not None:
+            keys.pop(ws_id, None)
             stations[ws_id]["state"] = "DISCONNECTED"
             print_stations()
             operator_id = operators.pop(ws_id, None)
@@ -220,6 +274,17 @@ def apply_command(action, ws_id, seconds="10"):
         operator_id = operators.pop(ws_id, None)
         if operator_id:
             send_to_operator(operator_id, "ABORTED", "station out of service")
+    elif action == "revoke":
+        if ws_id not in keys:
+            print(f"{ws_id} has no key to revoke, it is {state}")
+            return
+        stations[ws_id]["state"] = "OUT_OF_SERVICE"
+        pending[ws_id] = "REVOKED"  # goes out as the answer to its next poll
+        print(f"revoking {ws_id}'s key, it's out of service until it authenticates again")
+        audit(ws_id, stations[ws_id].get("ip", ""), "KEY_REVOKED", "by admin, out of service")
+        operator_id = operators.pop(ws_id, None)
+        if operator_id:
+            send_to_operator(operator_id, "ABORTED", "station out of service")
     elif action == "activate":
         if state != "OUT_OF_SERVICE":
             print(f"{ws_id} cannot be activated: it is {state}")
@@ -235,8 +300,8 @@ def admin_console():
             parts = input().split()
         except EOFError:  # no keyboard (e.g. on Railway), use the web panel instead
             return
-        if len(parts) not in (2, 3) or parts[0] not in ("start", "block", "activate"):
-            print("usage: start <ws_id|all> [seconds] | block <ws_id|all> | activate <ws_id|all>")
+        if len(parts) not in (2, 3) or parts[0] not in ("start", "block", "activate", "revoke"):
+            print("usage: start <ws_id|all> [seconds] | block <ws_id|all> | activate <ws_id|all> | revoke <ws_id|all>")
             continue
         action, target = parts[0], parts[1]
         seconds = parts[2] if len(parts) == 3 and parts[2].isdigit() else "10"
@@ -266,7 +331,7 @@ class Panel(BaseHTTPRequestHandler):
             target = query["ws"][0]
             targets = list(stations) if target == "all" else [target]
             for ws_id in targets:
-                if ws_id in stations and action in ("start", "block", "activate"):
+                if ws_id in stations and action in ("start", "block", "activate", "revoke"):
                     apply_command(action, ws_id)
             body = b"ok"
             content_type = "text/plain"
