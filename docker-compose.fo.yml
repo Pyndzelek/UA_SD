@@ -5,6 +5,6 @@ services:
     build:
       context: .
       dockerfile: WM_FO/Dockerfile
-    command: ["${KAFKA:?set KAFKA in .env}", "${OPERATOR:-OP1}"]
+    command: ["${KAFKA:?set KAFKA in .env}", "${OPERATOR:-OP1}", "--ip", "${MY_IP:-}"]
     stdin_open: true
     tty: true

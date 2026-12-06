@@ -144,28 +144,35 @@ def handle_monitor(conn, addr):
                 if fields[0] == "POLL":
                     send_message(conn, "NONE", keys.get(ws_id))
             elif fields[0] == "LEAK":
+                was_leak = stations[ws_id]["state"] == "LEAK"
                 stations[fields[1]]["state"] = "LEAK"
                 print_stations()
                 detail = "leak detected"
                 if len(fields) > 3:  # the leak stopped a watering: LEAK#ws#volume#seconds
                     detail += f", watered {fields[2]} l in {fields[3]} s"
                     print(f"{fields[1]}: watering stopped by leak, {fields[2]} l in {fields[3]} s")
+                if not was_leak:  # the monitor repeats it after reconnecting, log it once
+                    audit(ws_id, addr[0], "LEAK", detail)
                 operator_id = operators.pop(fields[1], None)
                 if operator_id:
                     send_to_operator(operator_id, "ABORTED", detail)
             elif fields[0] == "LEAK_CLEARED":
                 if stations[fields[1]]["state"] == "LEAK":
                     stations[fields[1]]["state"] = "AVAILABLE"
+                    audit(ws_id, addr[0], "LEAK_CLEARED", "engine ok again")
                 print_stations()
             elif fields[0] == "REQUEST":  # watering asked from the station's own menu
                 state = stations[fields[1]]["state"]
                 if state == "AVAILABLE":
                     print(f"{fields[1]}: manual watering for {fields[2]} s authorized")
-                    start_watering(fields[1], fields[2], "LOCAL")
+                    start_watering(fields[1], fields[2], "LOCAL", addr[0])
                 else:
-                    print(f"{fields[1]}: manual watering denied, station is {state}")
-                    pending[fields[1]] = f"DENIED#station is {state}"
+                    reason = not_available(ws_id)
+                    print(f"manual watering denied. {reason}")
+                    audit(ws_id, addr[0], "WATERING_DENIED", reason)
+                    pending[fields[1]] = f"DENIED#{reason}"
             elif fields[0] == "DONE":
+                audit(ws_id, addr[0], "WATERING_DONE", f"{fields[2]} l in {fields[3]} s")
                 report_progress(fields[1], ["DONE"] + fields[2:])
             elif fields[0] == "POLL":
                 if len(fields) > 2:
@@ -182,6 +189,7 @@ def handle_monitor(conn, addr):
         if ws_id is not None:
             keys.pop(ws_id, None)
             stations[ws_id]["state"] = "DISCONNECTED"
+            audit(ws_id, addr[0], "DISCONNECTED", "monitor lost")
             print_stations()
             operator_id = operators.pop(ws_id, None)
             if operator_id:
@@ -203,35 +211,51 @@ def listen_requests():
         print(f"FO request: {text}")
         fields = text.split("#")
         operator_id = fields[1]
+        # kafka hides who sent it, so the FO puts its own ip last: LIST#op#ip, REQUEST#op#ws#seconds#ip
+        ip = fields[2] if fields[0] == "LIST" and len(fields) > 2 else fields[4] if len(fields) > 4 else "unknown"
 
         if operator_id not in registered_operators:  # new operators are registered automatically
             registered_operators.append(operator_id)
-            save_operator(operator_id)
-            print(f"Operator {operator_id} registered")
+            print(f"Operator {operator_id} registered from {ip}")
+            audit(operator_id, ip, "OPERATOR_NEW", "first request")
+        save_operator(operator_id, ip)
 
         if fields[0] == "LIST":
             available = [f"{ws} ({info['location']})" for ws, info in stations.items() if info["state"] == "AVAILABLE"]
             reply = f"{operator_id}#LIST#{', '.join(available) or 'none'}"
+            audit(operator_id, ip, "FO_LIST", f"{len(available)} available")
         else:
             ws_id = fields[2]
             seconds = fields[3] if len(fields) > 3 else "10"
-            if ws_id not in stations:
-                reply = f"{operator_id}#DENIED#unknown station"
-            elif stations[ws_id]["state"] != "AVAILABLE":
-                reply = f"{operator_id}#DENIED#station is {stations[ws_id]['state']}"
+            audit(operator_id, ip, "FO_REQUEST", f"{ws_id} for {seconds} s")
+            if ws_id not in stations or stations[ws_id]["state"] != "AVAILABLE":
+                reason = not_available(ws_id)
+                print(f"{operator_id} denied. {reason}")
+                audit(operator_id, ip, "FO_DENIED", reason)
+                reply = f"{operator_id}#DENIED#{reason}"
             else:
                 operators[ws_id] = operator_id
-                start_watering(ws_id, seconds, operator_id)
+                start_watering(ws_id, seconds, operator_id, ip)
                 reply = f"{operator_id}#OK#irrigation ordered for {seconds} s"
 
         producer.send("fo-replies", reply.encode())
         producer.flush()
 
 
-def start_watering(ws_id, seconds, who):
+def not_available(ws_id):
+    if ws_id not in stations:
+        return f"WS {ws_id} not available. WS not registered."
+    state = stations[ws_id]["state"]
+    if state == "OUT_OF_SERVICE":
+        return f"WS {ws_id} not available. WS out of service."
+    return f"WS {ws_id} not available. WS is {state}."
+
+
+def start_watering(ws_id, seconds, who, ip):
     # who = operator id, LOCAL (station menu) or CENTRAL (console / panel)
     stations[ws_id].update({"state": "WATERING", "operator": who, "flow": "0", "volume": "0.0"})
     pending[ws_id] = f"START#{seconds}"
+    audit(who, ip, "WATERING_START", f"{ws_id} for {seconds} s")
     print_stations()
 
 
@@ -256,13 +280,14 @@ def report_progress(ws_id, data):
             print_stations()
 
 
-def apply_command(action, ws_id, seconds="10"):
+def apply_command(action, ws_id, seconds="10", ip="console"):
+    # ip = where the admin typed it: "console" or the ip of the panel's browser
     state = stations[ws_id]["state"]
     if action == "start":
         if state != "AVAILABLE":
             print(f"{ws_id} cannot start: it is {state}")
             return
-        start_watering(ws_id, seconds, "CENTRAL")
+        start_watering(ws_id, seconds, "CENTRAL", ip)
         print(f"{ws_id}: watering for {seconds} s ordered by CENTRAL")
         return
     elif action == "block":
@@ -271,6 +296,7 @@ def apply_command(action, ws_id, seconds="10"):
             return
         stations[ws_id]["state"] = "OUT_OF_SERVICE"
         pending[ws_id] = "BLOCK"
+        audit("CENTRAL", ip, "BLOCK", f"{ws_id} out of service")
         operator_id = operators.pop(ws_id, None)
         if operator_id:
             send_to_operator(operator_id, "ABORTED", "station out of service")
@@ -281,7 +307,7 @@ def apply_command(action, ws_id, seconds="10"):
         stations[ws_id]["state"] = "OUT_OF_SERVICE"
         pending[ws_id] = "REVOKED"  # goes out as the answer to its next poll
         print(f"revoking {ws_id}'s key, it's out of service until it authenticates again")
-        audit(ws_id, stations[ws_id].get("ip", ""), "KEY_REVOKED", "by admin, out of service")
+        audit("CENTRAL", ip, "KEY_REVOKED", f"{ws_id} out of service until it authenticates again")
         operator_id = operators.pop(ws_id, None)
         if operator_id:
             send_to_operator(operator_id, "ABORTED", "station out of service")
@@ -291,6 +317,7 @@ def apply_command(action, ws_id, seconds="10"):
             return
         stations[ws_id]["state"] = "AVAILABLE"
         pending[ws_id] = "ACTIVATE"
+        audit("CENTRAL", ip, "ACTIVATE", f"{ws_id} available")
     print_stations()
 
 
@@ -332,7 +359,7 @@ class Panel(BaseHTTPRequestHandler):
             targets = list(stations) if target == "all" else [target]
             for ws_id in targets:
                 if ws_id in stations and action in ("start", "block", "activate", "revoke"):
-                    apply_command(action, ws_id)
+                    apply_command(action, ws_id, ip=self.client_address[0])
             body = b"ok"
             content_type = "text/plain"
         else:

@@ -1,4 +1,5 @@
 import argparse
+import socket
 import time
 from kafka import KafkaConsumer, KafkaProducer
 
@@ -9,7 +10,23 @@ parser.add_argument("ws_id", nargs="?")  # WS1 (optional, without it the menu is
 parser.add_argument("seconds", nargs="?", type=int, default=10)
 parser.add_argument("--file")  # requests.txt (optional)
 parser.add_argument("--list", action="store_true")
+parser.add_argument("--ip", default="")  # this FO's ip for central's audit log, MY_IP in .env
 args = parser.parse_args()
+
+
+def my_ip():
+    # the address this machine uses to reach kafka, no packet is actually sent
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect((args.kafka.split(":")[0], 9))
+            return s.getsockname()[0]
+    except OSError:
+        return "unknown"
+
+
+if not args.ip:
+    args.ip = my_ip()
+print(f"{args.operator_id} reporting ip {args.ip} to WM_Central")
 
 try:
     consumer = KafkaConsumer(
@@ -46,14 +63,14 @@ def wait_for_answer(last_statuses):
 
 
 def request(ws_id, seconds):
-    producer.send("fo-requests", f"REQUEST#{args.operator_id}#{ws_id}#{seconds}".encode())
+    producer.send("fo-requests", f"REQUEST#{args.operator_id}#{ws_id}#{seconds}#{args.ip}".encode())
     producer.flush()
     print(f"{args.operator_id} asked for {ws_id} for {seconds} s, waiting for the answer...")
     wait_for_answer(("DENIED", "DONE", "ABORTED"))
 
 
 def list_available():
-    producer.send("fo-requests", f"LIST#{args.operator_id}".encode())
+    producer.send("fo-requests", f"LIST#{args.operator_id}#{args.ip}".encode())
     producer.flush()
     wait_for_answer(("LIST",))
 
