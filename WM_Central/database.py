@@ -12,6 +12,9 @@ def init_db(db_file):
             db.execute("CREATE TABLE IF NOT EXISTS registry (ws_id TEXT PRIMARY KEY, location TEXT, token TEXT, expires REAL)")
             db.execute("CREATE TABLE IF NOT EXISTS audit (time TEXT, who TEXT, ip TEXT, action TEXT, detail TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS operators (op_id TEXT PRIMARY KEY, ip TEXT, last_request TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS stations (ws_id TEXT PRIMARY KEY, location TEXT, state TEXT, flow TEXT, "
+                       "volume TEXT, operator TEXT, error TEXT, key_active INTEGER, ip TEXT)")
+            db.execute("CREATE TABLE IF NOT EXISTS central (updated REAL)")  # heartbeat, one row
             print("Database initialized")
     except:
         print("Error initializing database")
@@ -61,3 +64,19 @@ def load_operators():
     except:
         print("Error loading operators")
         return []
+
+
+def save_snapshot(stations, keys):
+    rows = []
+    for ws_id, info in list(stations.items()):  # the dict can change while we copy it
+        rows.append((ws_id, info.get("location"), info.get("state"), info.get("flow"), info.get("volume"),
+                     info.get("operator"), info.get("error", ""), 1 if ws_id in keys else 0, info.get("ip")))
+    try:
+        with sqlite3.connect(DB_FILE) as db:  
+            db.execute("DELETE FROM stations")
+            db.executemany("INSERT INTO stations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+            db.execute("DELETE FROM central")
+            db.execute("INSERT INTO central VALUES (?)", (time.time(),))
+        return True
+    except:
+        return False

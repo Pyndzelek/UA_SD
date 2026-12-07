@@ -4,7 +4,7 @@ import ssl
 import threading
 from cryptography.fernet import Fernet
 from protocol import recv_message, send_message
-from database import init_db, load_stations, load_operators, save_operator, find_registered, audit
+from database import init_db, load_stations, load_operators, save_operator, find_registered, audit, save_snapshot
 from kafka import KafkaConsumer, KafkaProducer
 
 import json
@@ -340,6 +340,21 @@ def admin_console():
                 print(f"unknown station {ws_id}")
 
 
+snapshot_ok = True
+
+
+def write_snapshot():
+    global snapshot_ok
+    ok = save_snapshot(stations, keys)
+    if ok != snapshot_ok:  # only say it when it changes
+        print("writing the state to the db again" if ok else "couldn't write the state to the db, api will show old data")
+        snapshot_ok = ok
+    timer = threading.Timer(1, write_snapshot)
+    timer.daemon = True
+    timer.start()
+
+
+write_snapshot()
 threading.Thread(target=admin_console, daemon=True).start()
 threading.Thread(target=listen_requests, daemon=True).start()
 
