@@ -4,6 +4,7 @@ import time
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+import API_Weather
 
 parser = argparse.ArgumentParser(description="API_Central")
 parser.add_argument("port", type=int)  # 8080
@@ -14,7 +15,7 @@ CENTRAL_TIMEOUT = 3
 
 
 def query(sql, params=()):
-    # rows as dicts, a missing table just means no rows
+    # rows as dicts and missing table just means no rows
     try:
         with sqlite3.connect(args.db) as db:
             db.row_factory = sqlite3.Row
@@ -67,11 +68,6 @@ def get_operators():
     return read("SELECT * FROM operators ORDER BY last_request DESC")
 
 
-@app.get("/weather")
-def get_weather():
-    return read("SELECT * FROM weather ORDER BY ws_id")
-
-
 @app.get("/audit")
 def get_audit(limit: int = 100):
     return read("SELECT * FROM audit ORDER BY rowid DESC LIMIT ?", (limit,))
@@ -86,6 +82,9 @@ def get_central():
     alive = age < CENTRAL_TIMEOUT
     return {"alive": alive, "age": age, "message": "" if alive else "WM_Central not responding"}
 
+
+API_Weather.init(args.db)
+app.include_router(API_Weather.router)  
 
 print(f"API_Central on port {args.port}, reading {args.db}, try it at /docs")
 uvicorn.run(app, host="0.0.0.0", port=args.port, log_level="warning")

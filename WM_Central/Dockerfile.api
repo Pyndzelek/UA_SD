@@ -1,6 +1,6 @@
 FROM python:3.10-slim
 WORKDIR /app
 RUN pip install fastapi==0.162.5 uvicorn==0.54.0
-COPY WM_Central/API_Central.py .
+COPY WM_Central/API_Central.py WM_Central/API_Weather.py ./
 RUN mkdir -p /app/data
 ENTRYPOINT ["python", "-u", "API_Central.py"]

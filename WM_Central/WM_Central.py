@@ -4,7 +4,7 @@ import ssl
 import threading
 from cryptography.fernet import Fernet
 from protocol import recv_message, send_message
-from database import init_db, load_stations, load_operators, save_operator, find_registered, audit, save_snapshot
+from database import init_db, load_stations, load_operators, save_operator, find_registered, audit, save_snapshot, load_weather
 from kafka import KafkaConsumer, KafkaProducer
 
 import json
@@ -52,6 +52,8 @@ print(f"WM_Central listening on port {args.port} (tls)")
 stations = {}
 pending = {}
 keys = {}  # ws_id token key, only in memory and new on every auth
+weather_blocked = set()  # stations we put out of service because of the weather, only these get activated again
+weather_errors = {}  # ws_id -> last weather error we printed
 operators = {}
 producer = KafkaProducer(bootstrap_servers=args.kafka)
 
@@ -277,6 +279,8 @@ def report_progress(ws_id, data):
             del operators[ws_id]
         if stations[ws_id]["state"] == "WATERING":
             stations[ws_id]["state"] = "AVAILABLE"
+            if weather_alert(ws_id):  # the watering was let finish, now it stops
+                weather_block(ws_id, "after its watering")
             print_stations()
 
 
@@ -340,11 +344,70 @@ def admin_console():
                 print(f"unknown station {ws_id}")
 
 
+weather = {}
+
+def weather_alert(ws_id):
+    return weather.get(ws_id, {}).get("alert", False)
+
+
+def weather_block(ws_id, when):
+    info = weather[ws_id]
+    stations[ws_id]["state"] = "OUT_OF_SERVICE"
+    pending[ws_id] = "BLOCK"
+    weather_blocked.add(ws_id)
+    print(f"weather alert in {info['city']}, {ws_id} out of service {when}")
+    audit("WM_W", info["ip"], "WEATHER_ALERT", f"{ws_id} ({info['city']}) out of service {when}")
+    operator_id = operators.pop(ws_id, None)
+    if operator_id:
+        send_to_operator(operator_id, "ABORTED", "station out of service, weather alert")
+
+
+def check_weather():
+    global weather
+    rows = load_weather()
+    if rows is None:
+        return
+    weather = rows
+    for ws_id, info in rows.items():
+        if ws_id not in stations:
+            continue
+        if weather_errors.get(ws_id, "") != info["error"]:  # only when it changes
+            if info["error"]:
+                print(f"{ws_id} weather: {info['error']}")
+                audit("WM_W", info["ip"], "WEATHER_ERROR", f"{ws_id} ({info['city']}): {info['error']}")
+            else:
+                print(f"{ws_id} weather is readable again")
+            weather_errors[ws_id] = info["error"]
+        state = stations[ws_id]["state"]
+        if info["alert"] and state == "AVAILABLE":
+            weather_block(ws_id, "now")
+        elif info["alert"] and state == "WATERING" and ws_id not in weather_blocked:
+            print(f"weather alert in {info['city']}, {ws_id} finishes its watering first")
+            audit("WM_W", info["ip"], "WEATHER_ALERT", f"{ws_id} ({info['city']}) blocked after its watering")
+            weather_blocked.add(ws_id)  # so we don't say it every second
+    for ws_id in list(weather_blocked):
+        if weather_alert(ws_id):
+            continue
+        weather_blocked.discard(ws_id)  # alert over (or the station left WM_W)
+        info = weather.get(ws_id)
+        if stations[ws_id]["state"] == "OUT_OF_SERVICE" and ws_id in keys:  # not if revoked meanwhile
+            stations[ws_id]["state"] = "AVAILABLE"
+            pending[ws_id] = "ACTIVATE"
+            if info:
+                print(f"weather is fine again in {info['city']}, {ws_id} available")
+                audit("WM_W", info["ip"], "WEATHER_CLEARED", f"{ws_id} ({info['city']}) available again")
+            else:  # removed from WM_W's list, no weather means no alert
+                print(f"WM_W isn't watching {ws_id} anymore, it's available")
+                audit("WM_W", "unknown", "WEATHER_CLEARED", f"{ws_id} no longer watched, available again")
+            print_stations()
+
+
 snapshot_ok = True
 
 
 def write_snapshot():
     global snapshot_ok
+    check_weather()
     ok = save_snapshot(stations, keys)
     if ok != snapshot_ok:  # only say it when it changes
         print("writing the state to the db again" if ok else "couldn't write the state to the db, api will show old data")

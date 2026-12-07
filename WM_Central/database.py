@@ -80,3 +80,13 @@ def save_snapshot(stations, keys):
         return True
     except:
         return False
+
+
+def load_weather():
+    try:
+        with sqlite3.connect(DB_FILE) as db:
+            rows = db.execute("SELECT ws_id, city, alert, error, ip FROM weather").fetchall()
+        return {ws_id: {"city": city, "alert": bool(alert), "error": error, "ip": ip}
+                for ws_id, city, alert, error, ip in rows}
+    except:
+        return None  # couldn't read it, keep things as they are
