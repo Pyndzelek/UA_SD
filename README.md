@@ -8,6 +8,18 @@ logs: `docker logs -f watering_management_system-central-1`
 
 admin console: `docker attach watering_management_system-central-1`
 
+api_central: `http://<ec2 ip>:8080/docs`
+
+front: `http://<ec2 ip>:3000` (security group needs 3000 and 8080 open)
+
+# front
+
+dev: `cd front && npm install && npm run dev`, then `http://localhost:3000`
+
+it reads API_Central from `API_CENTRAL_URL` (default `http://localhost:8080`), so run `python3 API_Central.py 8080` in WM_Central first
+
+docker: `docker compose up --build front api_central`
+
 # lab
 
 --- first station ---

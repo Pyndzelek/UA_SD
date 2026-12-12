@@ -43,5 +43,25 @@ services:
       - kafka
     restart: always
 
+  api_central:
+    build:
+      context: .
+      dockerfile: WM_Central/Dockerfile.api
+    command: ["8080", "--db", "/app/data/central.db"]
+    ports:
+      - "8080:8080"
+    volumes:
+      - central-data:/app/data # same db file that central writes
+    restart: always
+
+  front:
+    build: ./front
+    environment:
+      API_CENTRAL_URL: http://api_central:8080 # read at runtime, no ip baked in
+    ports:
+      - "3000:3000"
+    # no depends_on: the front starts even with api_central down and shows the error
+    restart: always
+
 volumes:
   central-data:

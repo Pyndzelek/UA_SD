@@ -20,10 +20,12 @@ services:
     build:
       context: .
       dockerfile: WM_Central/Dockerfile
-    command: ["5000", "kafka:19092"]
+    command: ["5000", "kafka:19092", "--db", "/app/data/central.db"]
     ports:
       - "5000:5000"
       - "8000:8000"
+    volumes:
+      - central-data:/app/data
     depends_on:
       - kafka
     restart: on-failure
@@ -74,3 +76,25 @@ services:
       dockerfile: WM_FO/Dockerfile
     command: ["kafka:19092", "OP1", "WS1"]
     profiles: ["tools"]
+
+  api_central:
+    build:
+      context: .
+      dockerfile: WM_Central/Dockerfile.api
+    command: ["8080", "--db", "/app/data/central.db"]
+    ports:
+      - "8080:8080"
+    volumes:
+      - central-data:/app/data
+    restart: on-failure
+
+  front:
+    build: ./front
+    environment:
+      API_CENTRAL_URL: http://api_central:8080
+    ports:
+      - "3000:3000"
+    restart: on-failure
+
+volumes:
+  central-data:

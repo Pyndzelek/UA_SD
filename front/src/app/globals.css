@@ -1,0 +1,15 @@
+@import "tailwindcss";
+
+@theme {
+  /* WATERING blinks like in the Central panel (animate-blink) */
+  --animate-blink: blink 1s infinite;
+  @keyframes blink {
+    50% {
+      background-color: var(--color-green-100);
+    }
+  }
+}
+
+body {
+  font-family: system-ui, sans-serif;
+}
