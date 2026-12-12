@@ -1,13 +1,24 @@
 # one watering station = two terminals, use your own -p name and WS_ID per station
-#   terminal 1 (monitor logs): WS_ID=WS1 LOCATION=Park docker compose -p ws1 -f docker-compose.ws.yml up --build monitor
+#   terminal 1 (monitor menu): WS_ID=WS1 LOCATION=Park docker compose -p ws1 -f docker-compose.ws.yml run --rm --build --use-aliases monitor
 #   terminal 2 (engine menu):  docker compose -p ws1 -f docker-compose.ws.yml run --rm --build --no-deps engine
 services:
   monitor:
     build:
       context: .
       dockerfile: WM_WS/Dockerfile.monitor
-    command: ["6001", "${CENTRAL_HOST:?set CENTRAL_HOST in .env}", "${CENTRAL_PORT:-5000}", "${WS_ID:-WS1}", "${LOCATION:-Park}"]
+    command:
+      [
+        "6001",
+        "${CENTRAL_HOST:?set CENTRAL_HOST in .env}",
+        "${CENTRAL_PORT:-5000}",
+        "${WS_ID:-WS1}",
+        "${LOCATION:-Park}",
+        "--registry",
+        "${REGISTRY_URL:?set REGISTRY_URL in .env}",
+      ]
     init: true  # Ctrl+C / docker stop end it at once instead of after 10 s
+    stdin_open: true  # menu: 1 register, 2 authenticate, 3 deregister, 4 wrong key
+    tty: true
 
   engine:
     build:

@@ -54,6 +54,17 @@ services:
       - central-data:/app/data # same db file that central writes
     restart: always
 
+  registry:
+    build:
+      context: .
+      dockerfile: WM_Registry/Dockerfile
+    command: ["8443", "--db", "/app/data/central.db"]
+    ports:
+      - "8443:8443"
+    volumes:
+      - central-data:/app/data # same db, central reads the keys the registry gives out
+    restart: always
+
   front:
     build: ./front
     environment:

@@ -1,0 +1,17 @@
+# weather office, runs on a lab pc next to the FO
+#   docker compose -f docker-compose.w.yml run --rm --build w
+# cities.txt is mounted, so the menu changes are saved on this pc and you can edit it before starting
+name: w
+services:
+  w:
+    build:
+      context: .
+      dockerfile: WM_W/Dockerfile
+    command: ["${API_CENTRAL_URL:?set API_CENTRAL_URL in .env}", "--cities", "/app/cities.txt"]
+    environment:
+      OPENWEATHER_KEY: ${OPENWEATHER_KEY:-} # from .env, never in the code or the image
+    volumes:
+      - ./WM_W/cities.txt:/app/cities.txt # the menu writes back to this file
+    init: true
+    stdin_open: true  # menu: show / set / remove cities, change key
+    tty: true

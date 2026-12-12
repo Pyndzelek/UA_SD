@@ -34,9 +34,12 @@ services:
     build:
       context: .
       dockerfile: WM_WS/Dockerfile.monitor
-    command: ["6001", "central", "5000", "WS1"]
+    command: ["6001", "central", "5000", "WS1", "Park", "--registry", "https://registry:8443"]
+    stdin_open: true # docker attach gives the register / authenticate menu
+    tty: true
     depends_on:
       - central
+      - registry
     restart: on-failure
 
   engine:
@@ -54,9 +57,12 @@ services:
     build:
       context: .
       dockerfile: WM_WS/Dockerfile.monitor
-    command: ["6001", "central", "5000", "WS2", "Garden"]
+    command: ["6001", "central", "5000", "WS2", "Garden", "--registry", "https://registry:8443"]
+    stdin_open: true
+    tty: true
     depends_on:
       - central
+      - registry
     restart: on-failure
 
   engine2:
@@ -76,6 +82,32 @@ services:
       dockerfile: WM_FO/Dockerfile
     command: ["kafka:19092", "OP1", "WS1"]
     profiles: ["tools"]
+
+  registry:
+    build:
+      context: .
+      dockerfile: WM_Registry/Dockerfile
+    command: ["8443", "--db", "/app/data/central.db"]
+    ports:
+      - "8443:8443"
+    volumes:
+      - central-data:/app/data
+    restart: on-failure
+
+  w:
+    build:
+      context: .
+      dockerfile: WM_W/Dockerfile
+    command: ["http://api_central:8080", "--cities", "/app/cities.txt"]
+    environment:
+      OPENWEATHER_KEY: ${OPENWEATHER_KEY:-}
+    volumes:
+      - ./WM_W/cities.txt:/app/cities.txt
+    stdin_open: true
+    tty: true
+    depends_on:
+      - api_central
+    restart: on-failure
 
   api_central:
     build:
