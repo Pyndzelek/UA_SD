@@ -65,7 +65,9 @@ def get_waterings():
 
 @app.get("/operators")
 def get_operators():
-    return read("SELECT * FROM operators ORDER BY last_request DESC")
+    return read("SELECT o.op_id, COALESCE(f.ip, o.ip) AS ip, o.last_request, f.op_id IS NOT NULL AS connected, f.since "
+                "FROM operators o LEFT JOIN fo_online f ON f.op_id = o.op_id "
+                "ORDER BY connected DESC, o.last_request DESC")
 
 
 @app.get("/audit")

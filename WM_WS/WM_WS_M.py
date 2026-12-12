@@ -127,7 +127,7 @@ def unintelligible(bad):
     if bad == state["garbled"]:
         return
     state["garbled"] = bad
-    text = "Unintelligible messages with WM_Central" if bad else "messages with WM_Central are readable again"
+    text = "Unintelligible messages with WM_Central." if bad else "messages with WM_Central are readable again"
     print(text)
     to_engine.put(f"INFO#{text}")
 

@@ -58,7 +58,7 @@ services:
     build:
       context: .
       dockerfile: WM_Registry/Dockerfile
-    command: ["8443", "--db", "/app/data/central.db"]
+    command: ["8443", "--db", "/app/data/central.db", "--token-minutes", "3"] # short so expiry can be shown live
     ports:
       - "8443:8443"
     volumes:

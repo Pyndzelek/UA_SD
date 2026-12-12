@@ -1,5 +1,6 @@
 import argparse
 import socket
+import threading
 import time
 from kafka import KafkaConsumer, KafkaProducer
 
@@ -36,7 +37,6 @@ try:
         auto_commit_interval_ms=1000,
         session_timeout_ms=6000,  # a crashed FO is forgotten quickly, so a restart rejoins fast
         heartbeat_interval_ms=2000,
-        consumer_timeout_ms=10000,  # stop waiting after 10 s without messages
     )
     producer = KafkaProducer(bootstrap_servers=args.kafka)
 except Exception as error:
@@ -44,7 +44,25 @@ except Exception as error:
     raise SystemExit(1)
 
 
+stop = threading.Event()  # set on quit, ends the heartbeat and the listener
+send_lock = threading.Lock()  # so no HELLO can be sent after the BYE
+
+
+def heartbeat():
+    # central shows this operator as connected while these keep coming
+    while True:
+        with send_lock:
+            if stop.is_set():
+                return
+            try:
+                producer.send("fo-requests", f"HELLO#{args.operator_id}#{args.ip}".encode())
+            except Exception:
+                pass  # kafka down, central see it as lost
+        time.sleep(2)
+
+
 def show(message):
+    # prints one reply, returns its status or None if it's for another operator
     operator_id, status, detail = message.value.decode().split("#", 2)
     if operator_id != args.operator_id:
         return None
@@ -55,24 +73,49 @@ def show(message):
     return status
 
 
-def wait_for_answer(last_statuses):
-    for message in consumer:
-        if show(message) in last_statuses:
-            return
-    print("Unable to connect to WM_Central (no answer)")
+# only the listener reads kafka, the rest of the program only sends
+waiting_since = None  # when we last heard about our request, None = not waiting
+done = threading.Event()  # set when the request is over: DONE, ABORTED, DENIED, LIST or no answer
+
+
+def listen():
+    global waiting_since
+    while not stop.is_set():
+        try:
+            records = consumer.poll(timeout_ms=1000)
+        except Exception:
+            time.sleep(1)  # kafka down, keep trying
+            continue
+        for messages in records.values():
+            for message in messages:
+                status = show(message)
+                if status in ("DONE", "ABORTED", "DENIED", "LIST"):
+                    waiting_since = None
+                    done.set()
+                elif status and waiting_since:
+                    waiting_since = time.time()  # OK / WATERING, central is still there
+        if waiting_since and time.time() - waiting_since > 10:
+            print("Unable to connect to WM_Central (no answer)")
+            waiting_since = None
+            done.set()
+
+
+def send(text):
+    global waiting_since
+    done.clear()
+    waiting_since = time.time()  # start the 10 s clock
+    producer.send("fo-requests", text.encode())
+    producer.flush()
 
 
 def request(ws_id, seconds):
-    producer.send("fo-requests", f"REQUEST#{args.operator_id}#{ws_id}#{seconds}#{args.ip}".encode())
-    producer.flush()
-    print(f"{args.operator_id} asked for {ws_id} for {seconds} s, waiting for the answer...")
-    wait_for_answer(("DENIED", "DONE", "ABORTED"))
+    send(f"REQUEST#{args.operator_id}#{ws_id}#{seconds}#{args.ip}")
+    print(f"{args.operator_id} asked for {ws_id} for {seconds} s")
 
 
 def list_available():
-    producer.send("fo-requests", f"LIST#{args.operator_id}#{args.ip}".encode())
-    producer.flush()
-    wait_for_answer(("LIST",))
+    send(f"LIST#{args.operator_id}#{args.ip}")
+    done.wait()  # show the list before the menu comes back
 
 
 def run_file(path):
@@ -88,6 +131,7 @@ def run_file(path):
             time.sleep(4)
         seconds = int(fields[1]) if len(fields) > 1 else 10
         request(fields[0], seconds)
+        done.wait() 
 
 
 def menu():
@@ -102,30 +146,46 @@ def menu():
             if not seconds.isdigit():
                 print("Please type a number of seconds")
                 continue
-            request(ws_id, int(seconds))
+            request(ws_id, int(seconds))  # the answer and the progress show up after that
         elif choice == "3":
             run_file(input("File: [requests.txt] ").strip() or "requests.txt")
         elif choice == "0":
             break
 
 
-# join the group first and print the replies we missed while this FO was closed
-print("Connecting to Kafka...")
-while True:
-    records = consumer.poll(timeout_ms=2000)
-    for messages in records.values():
-        for message in messages:
-            show(message)
-    if consumer.assignment() and not records:
-        break
+threading.Thread(target=heartbeat, daemon=True).start()
+try:
+    print("Connecting to Kafka...")
+    while True:
+        records = consumer.poll(timeout_ms=2000)
+        for messages in records.values():
+            for message in messages:
+                show(message)
+        if consumer.assignment() and not records:
+            break
 
-if args.list:
-    list_available()
-elif args.file:
-    run_file(args.file)
-elif args.ws_id:
-    request(args.ws_id, args.seconds)
-else:
-    menu()
-
-consumer.close()  # also saves what we read nothing is shown twice next time
+    listener = threading.Thread(target=listen, daemon=True)
+    listener.start()
+    if args.list:
+        list_available()
+    elif args.file:
+        run_file(args.file)
+    elif args.ws_id:
+        request(args.ws_id, args.seconds)
+        done.wait()  # stay until the watering is over
+    else:
+        menu()
+except KeyboardInterrupt:
+    pass
+finally:
+    with send_lock:
+        stop.set()
+        try:  # tell central we left on purpose, a crash is noticed by the missing heartbeats
+            producer.send("fo-requests", f"BYE#{args.operator_id}#{args.ip}".encode())
+            producer.flush(timeout=3)
+        except Exception:
+            pass
+    print(f"{args.operator_id} disconnected")
+    if "listener" in globals():
+        listener.join(3)  # let it finish its poll before the consumer is closed
+    consumer.close()  # also saves what we read nothing is shown twice next time

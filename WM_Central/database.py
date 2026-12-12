@@ -15,6 +15,8 @@ def init_db(db_file):
             db.execute("CREATE TABLE IF NOT EXISTS stations (ws_id TEXT PRIMARY KEY, location TEXT, state TEXT, flow TEXT, "
                        "volume TEXT, operator TEXT, error TEXT, key_active INTEGER, ip TEXT)")
             db.execute("CREATE TABLE IF NOT EXISTS central (updated REAL)")  # heartbeat, one row
+            db.execute("CREATE TABLE IF NOT EXISTS fo_online (op_id TEXT PRIMARY KEY, ip TEXT, since TEXT)")
+            db.execute("DELETE FROM fo_online") 
             print("Database initialized")
     except:
         print("Error initializing database")
@@ -46,6 +48,18 @@ def save_operator(op_id, ip):
                        (op_id, ip, time.strftime("%Y-%m-%d %H:%M:%S")))
     except:
         print("Error saving operator")
+
+
+def set_operator_online(op_id, ip, online):
+    try:
+        with sqlite3.connect(DB_FILE) as db:
+            if online:
+                db.execute("INSERT OR REPLACE INTO fo_online VALUES (?, ?, ?)",
+                           (op_id, ip, time.strftime("%Y-%m-%d %H:%M:%S")))
+            else:
+                db.execute("DELETE FROM fo_online WHERE op_id = ?", (op_id,))
+    except:
+        print("Error saving operator status")
 
 
 def load_stations():

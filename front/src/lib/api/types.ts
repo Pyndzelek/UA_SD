@@ -49,6 +49,8 @@ export type Operator = {
   op_id: string;
   ip: string | null;
   last_request: string;
+  connected: 0 | 1; // sqlite boolean, 1 while central gets its heartbeats
+  since: string | null; // when it connected, null if disconnected
 };
 
 // GET /weather

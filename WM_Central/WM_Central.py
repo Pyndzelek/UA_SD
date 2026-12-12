@@ -4,7 +4,7 @@ import ssl
 import threading
 from cryptography.fernet import Fernet
 from protocol import recv_message, send_message
-from database import init_db, load_stations, load_operators, save_operator, find_registered, audit, save_snapshot, load_weather
+from database import init_db, load_stations, load_operators, save_operator, set_operator_online, find_registered, audit, save_snapshot, load_weather
 from kafka import KafkaConsumer, KafkaProducer
 
 import json
@@ -58,8 +58,8 @@ operators = {}
 producer = KafkaProducer(bootstrap_servers=args.kafka)
 
 
-def send_to_operator(operator_id, status, detail):
-    producer.send("fo-replies", f"{operator_id}#{status}#{detail}".encode())
+def send_to_operator(operator_id, ws_id, status, detail):
+    producer.send("fo-replies", f"{operator_id}#{status}#{ws_id}: {detail}".encode())
     producer.flush()
 
 
@@ -92,7 +92,7 @@ def check_auth(ws_id, token):
 
 def unknown(ws_id, ip, bad):
     # only print and audit when it changes, not on every poll
-    error = f"Unable to connect to WS {ws_id}. unknown messages." if bad else ""
+    error = f"Unable to connect to WS {ws_id}. Unintelligible messages." if bad else ""
     if stations[ws_id].get("error", "") == error:
         return
     stations[ws_id]["error"] = error
@@ -157,7 +157,7 @@ def handle_monitor(conn, addr):
                     audit(ws_id, addr[0], "LEAK", detail)
                 operator_id = operators.pop(fields[1], None)
                 if operator_id:
-                    send_to_operator(operator_id, "ABORTED", detail)
+                    send_to_operator(operator_id, fields[1], "ABORTED", detail)
             elif fields[0] == "LEAK_CLEARED":
                 if stations[fields[1]]["state"] == "LEAK":
                     stations[fields[1]]["state"] = "AVAILABLE"
@@ -195,9 +195,35 @@ def handle_monitor(conn, addr):
             print_stations()
             operator_id = operators.pop(ws_id, None)
             if operator_id:
-                send_to_operator(operator_id, "ABORTED", "station monitor lost")
+                send_to_operator(operator_id, ws_id, "ABORTED", "station monitor lost")
     finally:
         conn.close()
+
+
+FO_TIMEOUT = 6  
+fo_seen = {}  # op_id -> (time of its last message, ip)  and here are only the connected ones
+
+
+def fo_alive(op_id, ip):
+    if op_id not in fo_seen:
+        print(f"operator {op_id} connected from {ip}")
+        audit(op_id, ip, "FO_CONNECTED", "")
+        set_operator_online(op_id, ip, True)
+    fo_seen[op_id] = (time.time(), ip)
+
+
+def fo_gone(op_id, ip, action, detail):
+    if fo_seen.pop(op_id, None) is None:
+        return
+    print(f"operator {op_id} {detail}")
+    audit(op_id, ip, action, detail)
+    set_operator_online(op_id, ip, False)
+
+
+def check_operators():
+    for op_id, (last, ip) in list(fo_seen.items()):
+        if time.time() - last > FO_TIMEOUT:
+            fo_gone(op_id, ip, "FO_LOST", f"lost, no heartbeat for {FO_TIMEOUT} s")
 
 
 def listen_requests():
@@ -210,17 +236,29 @@ def listen_requests():
 
     for message in consumer:
         text = message.value.decode()
-        print(f"FO request: {text}")
         fields = text.split("#")
         operator_id = fields[1]
-        # kafka hides who sent it, so the FO puts its own ip last: LIST#op#ip, REQUEST#op#ws#seconds#ip
-        ip = fields[2] if fields[0] == "LIST" and len(fields) > 2 else fields[4] if len(fields) > 4 else "unknown"
+        #  LIST#op#ip, HELLO#op#ip, REQUEST#op#ws#seconds#ip
+        ip = fields[2] if fields[0] in ("LIST", "HELLO", "BYE") and len(fields) > 2 else fields[4] if len(fields) > 4 else "unknown"
 
-        if operator_id not in registered_operators:  # new operators are registered automatically
+        if fields[0] == "BYE":
+            fo_gone(operator_id, ip, "FO_DISCONNECTED", "disconnected")
+            continue
+        if fields[0] == "HELLO" and time.time() - message.timestamp / 1000 > FO_TIMEOUT:
+            continue  # old heartbeat left in kafka while central was down
+        if fields[0] != "HELLO":  # heartbeats every 2 s would flood the console
+            print(f"FO request: {text}")
+
+        new = operator_id not in registered_operators
+        if new:  # new operators are registered automatically
             registered_operators.append(operator_id)
             print(f"Operator {operator_id} registered from {ip}")
-            audit(operator_id, ip, "OPERATOR_NEW", "first request")
-        save_operator(operator_id, ip)
+            audit(operator_id, ip, "OPERATOR_NEW", "first message")
+        if new or fields[0] != "HELLO":
+            save_operator(operator_id, ip)
+        fo_alive(operator_id, ip)
+        if fields[0] == "HELLO":
+            continue
 
         if fields[0] == "LIST":
             available = [f"{ws} ({info['location']})" for ws, info in stations.items() if info["state"] == "AVAILABLE"]
@@ -234,11 +272,11 @@ def listen_requests():
                 reason = not_available(ws_id)
                 print(f"{operator_id} denied. {reason}")
                 audit(operator_id, ip, "FO_DENIED", reason)
-                reply = f"{operator_id}#DENIED#{reason}"
+                reply = f"{operator_id}#DENIED#{ws_id}: {reason}"
             else:
                 operators[ws_id] = operator_id
                 start_watering(ws_id, seconds, operator_id, ip)
-                reply = f"{operator_id}#OK#irrigation ordered for {seconds} s"
+                reply = f"{operator_id}#OK#{ws_id}: irrigation ordered for {seconds} s"
 
         producer.send("fo-replies", reply.encode())
         producer.flush()
@@ -270,12 +308,12 @@ def report_progress(ws_id, data):
         stations[ws_id]["flow"] = data[1]
         stations[ws_id]["volume"] = data[2]
         if operator_id:
-            send_to_operator(operator_id, "WATERING", f"{data[1]} l/min, {data[2]} l")
+            send_to_operator(operator_id, ws_id, "WATERING", f"{data[1]} l/min, {data[2]} l")
     elif data[0] == "DONE":
         print(f"{ws_id}: finished, total {data[1]} l in {data[2]} s")
         stations[ws_id]["volume"] = data[1]  # panel keeps showing the last total
         if operator_id:
-            send_to_operator(operator_id, "DONE", f"total {data[1]} l in {data[2]} s")
+            send_to_operator(operator_id, ws_id, "DONE", f"total {data[1]} l in {data[2]} s")
             del operators[ws_id]
         if stations[ws_id]["state"] == "WATERING":
             stations[ws_id]["state"] = "AVAILABLE"
@@ -303,7 +341,7 @@ def apply_command(action, ws_id, seconds="10", ip="console"):
         audit("CENTRAL", ip, "BLOCK", f"{ws_id} out of service")
         operator_id = operators.pop(ws_id, None)
         if operator_id:
-            send_to_operator(operator_id, "ABORTED", "station out of service")
+            send_to_operator(operator_id, ws_id, "ABORTED", "station out of service")
     elif action == "revoke":
         if ws_id not in keys:
             print(f"{ws_id} has no key to revoke, it is {state}")
@@ -314,7 +352,7 @@ def apply_command(action, ws_id, seconds="10", ip="console"):
         audit("CENTRAL", ip, "KEY_REVOKED", f"{ws_id} out of service until it authenticates again")
         operator_id = operators.pop(ws_id, None)
         if operator_id:
-            send_to_operator(operator_id, "ABORTED", "station out of service")
+            send_to_operator(operator_id, ws_id, "ABORTED", "station out of service")
     elif action == "activate":
         if state != "OUT_OF_SERVICE":
             print(f"{ws_id} cannot be activated: it is {state}")
@@ -359,7 +397,7 @@ def weather_block(ws_id, when):
     audit("WM_W", info["ip"], "WEATHER_ALERT", f"{ws_id} ({info['city']}) out of service {when}")
     operator_id = operators.pop(ws_id, None)
     if operator_id:
-        send_to_operator(operator_id, "ABORTED", "station out of service, weather alert")
+        send_to_operator(operator_id, ws_id, "ABORTED", "station out of service, weather alert")
 
 
 def check_weather():
@@ -408,6 +446,7 @@ snapshot_ok = True
 def write_snapshot():
     global snapshot_ok
     check_weather()
+    check_operators()
     ok = save_snapshot(stations, keys)
     if ok != snapshot_ok:  # only say it when it changes
         print("writing the state to the db again" if ok else "couldn't write the state to the db, api will show old data")
