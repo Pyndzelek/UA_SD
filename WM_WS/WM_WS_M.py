@@ -80,8 +80,12 @@ def health_check(conn, engine_lost):
                 fields = answer.split("#")
                 to_central.put(f"DONE#{args.ws_id}#{fields[1]}#{fields[2]}")
             elif answer.startswith("REQUEST"):  # watering asked from the station menu
-                to_central.put(f"REQUEST#{args.ws_id}#{answer.split('#')[1]}")
-                print("Someone asked for watering on the station menu, passing it on to Central")
+                if not state["key"]:  # not authenticated, a queued request would start much later out of nowhere
+                    print("Someone asked for watering on the station menu, but we're not connected to WM_Central")
+                    to_engine.put("INFO#Unable to connect to WM_Central.")
+                else:
+                    to_central.put(f"REQUEST#{args.ws_id}#{answer.split('#')[1]}")
+                    print("Someone asked for watering on the station menu, passing it on to Central")
 
         while not to_engine.empty():
             command = to_engine.get()
@@ -285,6 +289,9 @@ def authenticate():
 def toggle_wrong_key():
     state["wrong_key"] = not state["wrong_key"]
     print("now using a wrong key (test)" if state["wrong_key"] else "back to the real key")
+    real = state["key"] or "none yet, authenticate first (2)"
+    print(f"  real key from central: {real}{'' if state['wrong_key'] else '   <- in use'}")
+    print(f"  wrong test key:        {bad_key}{'   <- in use' if state['wrong_key'] else ''}")
 
 
 def menu():

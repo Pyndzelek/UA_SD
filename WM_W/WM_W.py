@@ -9,7 +9,7 @@ import urllib.request
 parser = argparse.ArgumentParser(description="WM_W - weather control office")
 parser.add_argument("api_central")  
 parser.add_argument("--key", default=os.environ.get("OPENWEATHER_KEY", ""))  
-parser.add_argument("--cities", default="cities.txt")  # one "WS1 Alicante" per line
+parser.add_argument("--cities", default="cities.txt")  # one "WS1 City" per line
 parser.add_argument("--openweather", default="https://api.openweathermap.org")
 args = parser.parse_args()
 
